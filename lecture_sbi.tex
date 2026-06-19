@@ -1,0 +1,787 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes,calc}
+\usepackage{algorithm2e}
+\usepackage{tcolorbox}
+\usepackage{multicol}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{caption}
+
+% Colors
+\definecolor{accent}{RGB}{45,100,160}
+\definecolor{highlight}{RGB}{200,60,60}
+\definecolor{defbg}{RGB}{235,245,255}
+\definecolor{exbg}{RGB}{255,245,230}
+\definecolor{rembg}{RGB}{240,255,240}
+
+% Custom environments
+\newtcolorbox{definition}[1][]{colback=defbg, colframe=accent, title={#1}, fonttitle=\bfseries}
+\newtcolorbox{example}[1][]{colback=exbg, colframe=orange!70!black, title={#1}, fonttitle=\bfseries}
+\newtcolorbox{remark}[1][]{colback=rembg, colframe=green!50!black, title={#1}, fonttitle=\bfseries}
+
+% Section styling
+\titleformat{\section}{\Large\bfseries\color{accent}}{\thesection}{1em}{}
+\titleformat{\subsection}{\large\bfseries\color{accent!80!black}}{\thesubsection}{1em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{accent!60!black}}{\thesubsubsection}{1em}{}
+
+% Header
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textcolor{accent}{Simulation-Based Inference --- PhD Lecture Notes}}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\KL}{\mathrm{KL}}
+\newcommand{\given}{\,|\,}
+
+\title{\textcolor{accent}{\Huge Simulation-Based Inference}\\[0.5em]
+\Large From Intractable Likelihoods to Amortized Neural Posteriors\\[0.3em]
+\large PhD Lecture Notes --- Computational Neuroscience}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\vspace{-1cm}
+\begin{abstract}
+These lecture notes provide a graduate-level introduction to Simulation-Based Inference (SBI), with emphasis on applications to computational neuroscience. We cover the mathematical foundations of neural posterior estimation, likelihood estimation, and ratio estimation, with concrete examples from neural mass models including the Jansen--Rit cortical column model and the Larter--Breakspear 4D model with PV/SST inhibitory populations. We compare SBI to traditional approaches (grid search, ABC) and discuss advanced topics including sequential methods, amortization, summary statistic design, and diagnostics.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ======================================================================
+\section{Introduction: The Inverse Problem in Neuroscience}
+\label{sec:intro}
+% ======================================================================
+
+\subsection{The Forward and Inverse Problems}
+
+Computational neuroscience models are defined by a \emph{forward problem}: given biophysical parameters $\bm{\theta}$ (conductances, coupling strengths, external currents), a simulator $\mathcal{S}$ produces synthetic neural data $\mathbf{x}$:
+\begin{equation}
+\bm{\theta} \xrightarrow{\;\mathcal{S}\;} \mathbf{x} \sim p(\mathbf{x} \given \bm{\theta}).
+\end{equation}
+
+The \emph{inverse problem}---determining which parameters could have generated observed data $\mathbf{x}_\mathrm{obs}$---requires the posterior distribution:
+\begin{equation}
+\label{eq:bayes}
+p(\bm{\theta} \given \mathbf{x}_\mathrm{obs}) = \frac{p(\mathbf{x}_\mathrm{obs} \given \bm{\theta})\, p(\bm{\theta})}{p(\mathbf{x}_\mathrm{obs})},
+\end{equation}
+where $p(\bm{\theta})$ is the prior, $p(\mathbf{x}_\mathrm{obs} \given \bm{\theta})$ is the likelihood, and $p(\mathbf{x}_\mathrm{obs}) = \int p(\mathbf{x}_\mathrm{obs}\given\bm{\theta})\,p(\bm{\theta})\,d\bm{\theta}$ is the evidence.
+
+\subsection{Why Is the Likelihood Intractable?}
+
+For neural mass models, the likelihood $p(\mathbf{x}\given\bm{\theta})$ is unavailable in closed form because:
+\begin{enumerate}
+    \item The simulator involves stochastic differential equations (SDEs) with It\^o noise---the transition density between time steps is not analytically tractable.
+    \item High-dimensional latent state trajectories $(V(t), W(t), Z_\mathrm{PV}(t), Z_\mathrm{SST}(t))$ are marginalized out.
+    \item Summary statistics---such as the Welch power spectral density (PSD)---involve nonlinear, non-invertible transformations.
+    \item There is no closed-form mapping from parameters to spectral shape.
+\end{enumerate}
+
+\begin{remark}[Key Observation]
+While we \emph{cannot evaluate} $p(\mathbf{x}\given\bm{\theta})$, we \emph{can sample} from it by running the simulator. This is precisely the setting for \textbf{simulation-based inference}.
+\end{remark}
+
+
+\subsection{Running Examples: Two Neural Mass Models}
+
+Throughout these notes, we use two concrete models:
+
+\subsubsection{The Jansen--Rit Model}
+\label{sec:jansen_rit}
+
+The Jansen--Rit model~\cite{jansen1995} describes a cortical column with three populations: pyramidal cells, excitatory interneurons, and inhibitory interneurons. The model has 6 state variables (3 populations $\times$ 2nd-order ODEs) and produces EEG-like oscillations.
+
+The sigmoid firing rate function is:
+\begin{equation}
+S(v) = \frac{2e_0}{1 + \exp\!\big(r(v_0 - v)\big)},
+\end{equation}
+with $e_0 = 2.5$~s$^{-1}$, $v_0 = 6$~mV, $r = 0.56$~mV$^{-1}$.
+
+The dynamics are governed by:
+\begin{align}
+\ddot{y}_0 &= Aa\, S(y_1 - y_2) - 2a\dot{y}_0 - a^2 y_0, \\
+\ddot{y}_1 &= Aa\left[p(t) + C_2\, S(C_1 y_0)\right] - 2a\dot{y}_1 - a^2 y_1, \\
+\ddot{y}_2 &= Bb\, C_4\, S(C_3 y_0) - 2b\dot{y}_2 - b^2 y_2,
+\end{align}
+where $p(t) \sim \mathcal{N}(\bar{p}, \sigma_p^2)$ is stochastic external input. The EEG-like output is $y_1(t) - y_2(t)$ (net postsynaptic potential at pyramidal dendrites). Key parameters include $A$ (excitatory PSP amplitude), $B$ (inhibitory PSP amplitude), $C$ (connectivity scaling), and $\bar{p}$ (mean input).
+
+\subsubsection{The Larter--Breakspear 4D Model with PV/SST Interneurons}
+\label{sec:lb4d}
+
+The Larter--Breakspear PV-SST model~\cite{breakspear2003} extends the original 2-state Larter--Breakspear model with distinct parvalbumin (PV) and somatostatin (SST) inhibitory populations. It has four state variables:
+\begin{itemize}[nosep]
+    \item $V$: Pyramidal cell membrane potential
+    \item $W$: Potassium (K$^+$) channel gating variable
+    \item $Z_\mathrm{PV}$: PV inhibitory interneuron activity
+    \item $Z_\mathrm{SST}$: SST inhibitory interneuron activity
+\end{itemize}
+
+\paragraph{Sigmoid activation functions.} Channel gating and firing rates use hyperbolic tangent sigmoids:
+\begin{align}
+m_\mathrm{Ca}(V) &= \tfrac{1}{2}\!\left(1 + \tanh\!\left(\frac{V - T_\mathrm{Ca}}{\delta_\mathrm{Ca}}\right)\right), &
+m_\mathrm{Na}(V) &= \tfrac{1}{2}\!\left(1 + \tanh\!\left(\frac{V - T_\mathrm{Na}}{\delta_\mathrm{Na}}\right)\right), \\
+m_K(V) &= \tfrac{1}{2}\!\left(1 + \tanh\!\left(\frac{V - T_K}{\delta_K}\right)\right), &
+Q_V(V) &= \tfrac{1}{2}Q_{V,\max}\!\left(1 + \tanh\!\left(\frac{V - V_T}{d_V}\right)\right).
+\end{align}
+
+The PV and SST firing rates have the same functional form:
+\begin{equation}
+Q_{Z,\mathrm{PV}} = \tfrac{1}{2}Q_{Z,\max}^\mathrm{PV}\!\left(1 + \tanh\!\left(\frac{Z_\mathrm{PV} - Z_{T}^\mathrm{PV}}{d_Z^\mathrm{PV}}\right)\right), \quad
+Q_{Z,\mathrm{SST}} = \tfrac{1}{2}Q_{Z,\max}^\mathrm{SST}\!\left(1 + \tanh\!\left(\frac{Z_\mathrm{SST} - Z_{T}^\mathrm{SST}}{d_Z^\mathrm{SST}}\right)\right).
+\end{equation}
+
+\paragraph{Ionic currents.} The calcium current includes local recurrent excitation and (in the network version) long-range coupling:
+\begin{align}
+I_\mathrm{Ca} &= \Big[g_\mathrm{Ca} + (1-C)\,r_\mathrm{NMDA}\,w_{\mathrm{Pyr}\to\mathrm{Pyr}}\,Q_V + C\,r_\mathrm{NMDA}\,w_{\mathrm{Pyr}\to\mathrm{Pyr}}\,c_\mathrm{glob}\Big]\,m_\mathrm{Ca}\,(V - V_\mathrm{Ca}), \\
+I_K &= g_K\, W\, (V - V_K), \qquad I_L = g_L\,(V - V_L), \\
+I_\mathrm{Na} &= \Big[g_\mathrm{Na}\,m_\mathrm{Na} + (1-C)\,w_{\mathrm{Pyr}\to\mathrm{Pyr}}\,Q_V + C\,w_{\mathrm{Pyr}\to\mathrm{Pyr}}\,c_\mathrm{glob}\Big]\,(V - V_\mathrm{Na}), \\
+I_\mathrm{inh}^\mathrm{PV} &= w_{\mathrm{PV}\to\mathrm{Pyr}}\, Z_\mathrm{PV}\, Q_{Z,\mathrm{PV}}, \qquad
+I_\mathrm{inh}^\mathrm{SST} = w_{\mathrm{SST}\to\mathrm{Pyr}}\, Z_\mathrm{SST}\, Q_{Z,\mathrm{SST}}.
+\end{align}
+
+\paragraph{Equations of motion.} The full system is:
+\begin{align}
+\frac{dV}{dt} &= \tau\Big(-I_\mathrm{Ca} - I_K - I_L - I_\mathrm{Na} - I_\mathrm{inh}^\mathrm{PV} - I_\mathrm{inh}^\mathrm{SST} + a_\mathrm{ne}\,I_\mathrm{ext}^\mathrm{Pyr}\Big), \label{eq:dVdt}\\[4pt]
+\frac{dW}{dt} &= \tau\,\phi\,\frac{m_K(V) - W}{\tau_K}, \label{eq:dWdt}\\[4pt]
+\frac{dZ_\mathrm{PV}}{dt} &= \tau\, b_\mathrm{PV}\Big(a_\mathrm{ni}\,I_\mathrm{ext}^\mathrm{PV} + w_{\mathrm{Pyr}\to\mathrm{PV}}\,V\,Q_V - w_{\mathrm{SST}\to\mathrm{PV}}\,Z_\mathrm{SST}\,Q_{Z,\mathrm{SST}} - w_{\mathrm{PV}\to\mathrm{PV}}\,Z_\mathrm{PV}\,Q_{Z,\mathrm{PV}}\Big), \label{eq:dZPVdt}\\[4pt]
+\frac{dZ_\mathrm{SST}}{dt} &= \tau\, b_\mathrm{SST}\Big(a_\mathrm{ni}\,I_\mathrm{ext}^\mathrm{SST} + w_{\mathrm{Pyr}\to\mathrm{SST}}\,V\,Q_V - w_{\mathrm{PV}\to\mathrm{SST}}\,Z_\mathrm{PV}\,Q_{Z,\mathrm{PV}} - w_{\mathrm{SST}\to\mathrm{SST}}\,Z_\mathrm{SST}\,Q_{Z,\mathrm{SST}}\Big). \label{eq:dZSSTdt}
+\end{align}
+
+\begin{definition}[Dynamical Regimes of the LB4D Model]
+The parameter $d_V$ (pyramidal firing threshold slope) controls the dynamical regime:
+\begin{itemize}[nosep]
+    \item $d_V < 0.55$: Fixed point dynamics (equilibrium)
+    \item $0.55 < d_V < 0.59$: Limit cycle attractors (oscillations)
+    \item $d_V > 0.59$: Chaotic attractors (mixed-amplitude spiking)
+\end{itemize}
+The chaotic regime with large-amplitude variable-height spiking is the target for DBS (deep brain stimulation) studies.
+\end{definition}
+
+\paragraph{Default parameter values.} Table~\ref{tab:lb4d_params} lists the default parameters from the implementation.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Default parameters of the LB4D-PVST model (from \texttt{LarterBreakspearPVSST\_Inhib\_Fixed.py}).}
+\label{tab:lb4d_params}
+\begin{tabular}{llcl}
+\toprule
+\textbf{Group} & \textbf{Parameter} & \textbf{Value} & \textbf{Description} \\
+\midrule
+Conductances & $g_\mathrm{Ca}$, $g_K$, $g_L$, $g_\mathrm{Na}$ & 1.1, 2.0, 0.5, 6.7 & Ion channel conductances \\
+Thresholds & $T_\mathrm{Ca}$, $T_K$, $T_\mathrm{Na}$ & $-0.01$, $0.0$, $0.3$ & Channel activation thresholds \\
+Slopes & $\delta_\mathrm{Ca}$, $\delta_K$, $\delta_\mathrm{Na}$ & 0.15, 0.3, 0.15 & Channel activation slopes \\
+Nernst & $V_\mathrm{Ca}$, $V_K$, $V_L$, $V_\mathrm{Na}$ & 1.0, $-0.7$, $-0.5$, 0.53 & Reversal potentials \\
+Kinetics & $\phi$, $\tau_K$ & 0.7, 1.0 & Temperature factor, K$^+$ time constant \\
+Coupling & $C$, $r_\mathrm{NMDA}$ & 0.05, 0.55 & Global coupling weight, NMDA ratio \\
+Inputs & $I_\mathrm{ext}^\mathrm{Pyr}$, $I_\mathrm{ext}^\mathrm{PV}$, $I_\mathrm{ext}^\mathrm{SST}$ & 0.3, 0.312, 0.312 & External currents \\
+Synaptic & $w_{\mathrm{Pyr}\to\mathrm{Pyr}}$ & 0.562 & Local pyramidal recurrence \\
+& $w_{\mathrm{PV}\to\mathrm{Pyr}}$, $w_{\mathrm{SST}\to\mathrm{Pyr}}$ & 0.31, 0.42 & Inhibitory $\to$ pyramidal \\
+Firing & $V_T$, $d_V$ & 0.0, 0.66 & Pyramidal threshold and slope \\
+Time & $\tau$, $b_\mathrm{PV}$, $b_\mathrm{SST}$ & 1.0, 0.5, 0.5 & Time scale factors \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Network coupling.} In the tvbo-optim implementation, multiple brain regions are coupled via a connectome-based delay graph:
+\begin{equation}
+c_\mathrm{glob}^{(i)} = \sum_{j} G\, w_{ij}\, f\!\left(V_j\!\left(t - \frac{L_{ij}}{c_v\,\tau}\right)\right),
+\end{equation}
+where $G$ is the global coupling gain, $w_{ij}$ are connectome weights, $L_{ij}$ are tract lengths, $c_v$ is conduction speed, and $f(\cdot)$ is a hyperbolic tangent coupling function. The delay $L_{ij}/(c_v\,\tau)$ is rescaled by the time scale factor $\tau$.
+
+
+% ======================================================================
+\section{Traditional Approaches to Model Fitting}
+\label{sec:traditional}
+% ======================================================================
+
+\subsection{Grid Search and Coordinate Descent}
+
+The tvbo-optim pipeline uses \emph{staged coordinate descent} to fit the LB4D model:
+
+\begin{enumerate}
+    \item \textbf{Outer grid} (SLURM array dimension): Sweep $(t_\mathrm{scale}, G)$ on a $15 \times 15$ grid. Each pair requires a graph rebuild (delay buffer reallocation), so these are fixed per job.
+    \item \textbf{Inner grid} (vectorized via \texttt{ParallelExecution}): Sweep 2 dynamics parameters per stage on a $15 \times 15$ grid using JAX's \texttt{pmap}.
+    \item \textbf{Sequential stages:}
+    \begin{itemize}[nosep]
+        \item Stage 1: $(d_V, w_{\mathrm{Pyr}\to\mathrm{Pyr}})$ --- regime knobs
+        \item Stage 2: $(I_\mathrm{ext}^\mathrm{PV}, I_\mathrm{ext}^\mathrm{SST})$ --- DBS-relevant interneuron drives
+        \item Stage 3: $(C, I_\mathrm{ext}^\mathrm{Pyr})$ --- coupling and pyramidal drive
+    \end{itemize}
+    \item \textbf{Screening:} At each stage, the winner is chosen using an effective loss that penalizes non-spiking regimes:
+    \begin{equation}
+    \ell_\mathrm{eff} = \text{MSE} + \mathbb{1}\!\left[\mathrm{var}(V) < \text{AMP\_MIN} \;\lor\; \mathrm{kurt}(V) < \text{KURT\_MIN}\right] \times 10^6.
+    \end{equation}
+\end{enumerate}
+
+\textbf{Total cost:} $3 \times 15^2 = 675$ evaluations per job $\times$ 225 SLURM jobs $= 151{,}875$ simulations.
+
+\textbf{Limitations:}
+\begin{itemize}[nosep]
+    \item Exponential scaling with dimensionality ($\mathcal{O}(N^d)$)
+    \item Sequential freezing may miss the global optimum (greedy path dependence)
+    \item Yields a \emph{point estimate} only---no uncertainty quantification
+    \item Parameter correlations are invisible (each stage is a 2D marginal)
+\end{itemize}
+
+\subsection{The Loss Function: MSE on Log-PSD}
+
+The fitting target is the power spectral density (PSD) of the simulated membrane potential. The loss function from \texttt{psd\_fitting\_lib.py} uses Welch's method with an optimal global offset:
+
+\begin{definition}[PSD Loss with Optimal Gain Offset]
+Given simulated PSD $S_\mathrm{sim}(f)$ and empirical target $S_\mathrm{obs}(f)$ on a log-spaced frequency grid $\{f_k\}_{k=1}^n$:
+\begin{equation}
+\text{MSE} = \frac{1}{n}\sum_{k=1}^{n} \Big[\log_{10} S_\mathrm{sim}(f_k) + c^* - \log_{10} S_\mathrm{obs}(f_k)\Big]^2,
+\end{equation}
+where the optimal offset $c^*$ is computed analytically:
+\begin{equation}
+c^* = \frac{1}{n}\sum_{k=1}^{n} \Big[\log_{10} S_\mathrm{obs}(f_k) - \log_{10} S_\mathrm{sim}(f_k)\Big].
+\end{equation}
+This frees one global amplitude degree of freedom because model $V$ and empirical LFP are in arbitrary units. The fit focuses on \emph{spectral shape}, not absolute power.
+\end{definition}
+
+\subsection{Approximate Bayesian Computation (ABC)}
+
+ABC is a classical approach for likelihood-free inference:
+
+\begin{algorithm}[H]
+\SetAlgoLined
+\KwIn{Prior $p(\bm{\theta})$, simulator $\mathcal{S}$, observed data $\mathbf{x}_\mathrm{obs}$, tolerance $\epsilon$, distance $d(\cdot,\cdot)$}
+\For{$i = 1, \ldots, N$}{
+    Sample $\bm{\theta}_i \sim p(\bm{\theta})$\;
+    Simulate $\mathbf{x}_i \sim \mathcal{S}(\bm{\theta}_i)$\;
+    Accept $\bm{\theta}_i$ if $d(\mathbf{x}_i, \mathbf{x}_\mathrm{obs}) < \epsilon$\;
+}
+\Return{Accepted samples $\{\bm{\theta}_i : d(\mathbf{x}_i, \mathbf{x}_\mathrm{obs}) < \epsilon\}$}
+\caption{Rejection ABC}
+\end{algorithm}
+
+\textbf{Problems:} (1) Most samples are rejected (exponentially inefficient in high dimensions). (2) The tolerance $\epsilon$ trades off bias vs.\ sample size. (3) Choice of distance $d$ and summary statistics is critical. Sequential Monte Carlo ABC (SMC-ABC) improves efficiency but remains costly.
+
+
+% ======================================================================
+\section{Foundations of Simulation-Based Inference}
+\label{sec:sbi_foundations}
+% ======================================================================
+
+\subsection{The SBI Framework}
+
+Simulation-based inference (also called \emph{likelihood-free inference}) uses neural networks to bypass the intractable likelihood. The general workflow is:
+
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners, minimum width=3.5cm, minimum height=1cm, align=center, fill=defbg, font=\small},
+    arr/.style={-{Stealth[length=3mm]}, thick, accent}
+]
+\node[box] (prior) {1. Sample prior\\$\bm{\theta}_i \sim p(\bm{\theta})$};
+\node[box, right=1.8cm of prior] (sim) {2. Simulate\\$\mathbf{x}_i \sim p(\mathbf{x}\given\bm{\theta}_i)$};
+\node[box, right=1.8cm of sim] (train) {3. Train neural\\density estimator};
+\node[box, below=1.5cm of train] (post) {4. Obtain posterior\\$\hat{p}(\bm{\theta}\given\mathbf{x}_\mathrm{obs})$};
+\draw[arr] (prior) -- (sim);
+\draw[arr] (sim) -- (train);
+\draw[arr] (train) -- (post);
+\end{tikzpicture}
+\end{center}
+
+There are three main approaches, each targeting a different component of Bayes' theorem:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+\textbf{Method} & \textbf{What is learned} & \textbf{Inference requires} \\
+\midrule
+NPE (Neural Posterior Estimation) & $q_\phi(\bm{\theta}\given\mathbf{x}) \approx p(\bm{\theta}\given\mathbf{x})$ & Direct sampling \\
+NLE (Neural Likelihood Estimation) & $q_\phi(\mathbf{x}\given\bm{\theta}) \approx p(\mathbf{x}\given\bm{\theta})$ & MCMC with learned likelihood \\
+NRE (Neural Ratio Estimation) & $r_\phi(\bm{\theta},\mathbf{x}) \approx \frac{p(\bm{\theta}\given\mathbf{x})}{p(\bm{\theta})}$ & MCMC with learned ratio \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Neural Posterior Estimation (NPE)}
+\label{sec:npe}
+
+NPE directly learns the posterior $q_\phi(\bm{\theta}\given\mathbf{x}) \approx p(\bm{\theta}\given\mathbf{x})$ using a conditional density estimator, typically a \emph{conditional normalizing flow}.
+
+\subsubsection{Conditional Normalizing Flows}
+
+A normalizing flow defines an invertible transformation $f_\phi: \R^d \to \R^d$ between the parameter space and a base distribution $p_z(\mathbf{z}) = \mathcal{N}(\mathbf{0}, \mathbf{I})$:
+\begin{equation}
+\mathbf{z} = f_\phi(\bm{\theta}; \mathbf{x}), \qquad
+q_\phi(\bm{\theta}\given\mathbf{x}) = p_z\big(f_\phi(\bm{\theta};\mathbf{x})\big) \left|\det \frac{\partial f_\phi}{\partial \bm{\theta}}\right|.
+\end{equation}
+
+The flow is \emph{conditioned} on $\mathbf{x}$: a summary network $h_\psi(\mathbf{x})$ embeds the observation into a latent vector that modulates the flow's parameters. This allows the posterior shape to adapt to different observations.
+
+\textbf{Common architectures:}
+\begin{itemize}[nosep]
+    \item \textbf{MAF} (Masked Autoregressive Flow): Fast density evaluation, slow sampling. Each dimension is generated autoregressively.
+    \item \textbf{NSF} (Neural Spline Flow): Uses monotone rational-quadratic splines as the elementwise transform. Flexible and numerically stable.
+    \item \textbf{Real NVP}: Affine coupling layers. Fast in both directions but less expressive per layer.
+\end{itemize}
+
+\subsubsection{Training Objective}
+
+NPE minimizes the forward KL divergence, which reduces to maximizing the expected log-density:
+\begin{equation}
+\label{eq:npe_loss}
+\mathcal{L}(\phi) = -\frac{1}{N}\sum_{i=1}^{N} \log q_\phi(\bm{\theta}_i \given \mathbf{x}_i), \qquad (\bm{\theta}_i, \mathbf{x}_i) \sim p(\bm{\theta})\,p(\mathbf{x}\given\bm{\theta}).
+\end{equation}
+
+At convergence, $q_\phi(\bm{\theta}\given\mathbf{x}) \approx p(\bm{\theta}\given\mathbf{x})$ for all $\mathbf{x}$ in the training distribution.
+
+\begin{remark}[Inference at Test Time]
+Given a new observation $\mathbf{x}_\mathrm{obs}$, posterior samples are obtained by:
+\begin{enumerate}[nosep]
+    \item Sample $\mathbf{z} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$
+    \item Compute $\bm{\theta} = f_\phi^{-1}(\mathbf{z}; \mathbf{x}_\mathrm{obs})$
+\end{enumerate}
+This requires \emph{no new simulations}---inference is instantaneous.
+\end{remark}
+
+\subsection{Neural Likelihood Estimation (NLE)}
+
+NLE learns the likelihood $q_\phi(\mathbf{x}\given\bm{\theta}) \approx p(\mathbf{x}\given\bm{\theta})$ using the same training data $\{(\bm{\theta}_i, \mathbf{x}_i)\}$ but with the roles reversed:
+\begin{equation}
+\mathcal{L}_\mathrm{NLE}(\phi) = -\frac{1}{N}\sum_{i=1}^{N} \log q_\phi(\mathbf{x}_i \given \bm{\theta}_i).
+\end{equation}
+
+At inference time, the learned likelihood is combined with the prior via MCMC:
+\begin{equation}
+p(\bm{\theta}\given\mathbf{x}_\mathrm{obs}) \propto q_\phi(\mathbf{x}_\mathrm{obs}\given\bm{\theta})\,p(\bm{\theta}).
+\end{equation}
+
+\textbf{Advantage:} The prior can be changed at inference time without retraining. \textbf{Disadvantage:} Requires MCMC, which adds computational cost and convergence concerns.
+
+\subsection{Neural Ratio Estimation (NRE)}
+
+NRE frames inference as classification. A binary classifier is trained to distinguish joint samples $(\bm{\theta}, \mathbf{x}) \sim p(\bm{\theta}, \mathbf{x})$ from marginal samples $(\bm{\theta}, \mathbf{x}) \sim p(\bm{\theta})\,p(\mathbf{x})$:
+\begin{equation}
+d_\phi(\bm{\theta}, \mathbf{x}) = \sigma\!\left(\log r_\phi(\bm{\theta}, \mathbf{x})\right), \qquad
+r_\phi(\bm{\theta}, \mathbf{x}) \approx \frac{p(\bm{\theta}, \mathbf{x})}{p(\bm{\theta})\,p(\mathbf{x})} = \frac{p(\bm{\theta}\given\mathbf{x})}{p(\bm{\theta})}.
+\end{equation}
+
+The posterior is then:
+\begin{equation}
+p(\bm{\theta}\given\mathbf{x}_\mathrm{obs}) \propto r_\phi(\bm{\theta}, \mathbf{x}_\mathrm{obs})\,p(\bm{\theta}).
+\end{equation}
+
+\textbf{Advantage:} No density estimation needed (avoids normalizing flows). \textbf{Disadvantage:} Requires MCMC sampling.
+
+
+% ======================================================================
+\section{Sequential Methods and Amortization}
+\label{sec:sequential}
+% ======================================================================
+
+\subsection{Sequential Neural Posterior Estimation (SNPE)}
+
+Single-round NPE distributes simulations uniformly over the prior, which can waste budget in regions of low posterior probability. Sequential NPE (SNPE) addresses this by focusing simulations near the posterior.
+
+\begin{algorithm}[H]
+\SetAlgoLined
+\KwIn{Prior $p(\bm{\theta})$, simulator $\mathcal{S}$, observed data $\mathbf{x}_\mathrm{obs}$, number of rounds $R$, simulations per round $N_r$}
+Set $\tilde{p}_0 \leftarrow p(\bm{\theta})$\;
+\For{$r = 1, \ldots, R$}{
+    Sample $\bm{\theta}_i \sim \tilde{p}_{r-1}$ for $i = 1, \ldots, N_r$\;
+    Simulate $\mathbf{x}_i \sim \mathcal{S}(\bm{\theta}_i)$\;
+    Train $q_\phi^{(r)}(\bm{\theta}\given\mathbf{x})$ on $\{(\bm{\theta}_i, \mathbf{x}_i)\}$ with proposal correction\;
+    Set $\tilde{p}_r \leftarrow q_\phi^{(r)}(\bm{\theta}\given\mathbf{x}_\mathrm{obs})$\;
+}
+\Return{$q_\phi^{(R)}(\bm{\theta}\given\mathbf{x}_\mathrm{obs})$}
+\caption{Sequential Neural Posterior Estimation (SNPE)}
+\end{algorithm}
+
+\textbf{Proposal correction (SNPE-C / APT):} Because round-$r$ samples come from $\tilde{p}_{r-1}$ instead of $p(\bm{\theta})$, the training loss must be corrected:
+\begin{equation}
+\mathcal{L}_r(\phi) = -\sum_{i} \log q_\phi(\bm{\theta}_i\given\mathbf{x}_i) + \log \frac{\tilde{p}_{r-1}(\bm{\theta}_i)}{p(\bm{\theta}_i)}.
+\end{equation}
+
+\begin{example}[Analogy to the tvbo-optim Pipeline]
+The sequential stages in the LB4D fitting pipeline (Stage 1: regime knobs $\to$ Stage 2: interneuron drives $\to$ Stage 3: coupling) are conceptually similar to sequential SBI rounds: each stage refines the search based on previous results. However, SNPE:
+\begin{itemize}[nosep]
+    \item Explores all parameters \emph{jointly} (not 2 at a time)
+    \item Provides principled uncertainty quantification
+    \item Does not suffer from greedy path dependence
+\end{itemize}
+\end{example}
+
+\subsection{Amortization}
+
+\begin{definition}[Amortized Inference]
+An inference procedure is \textbf{amortized} if, after an upfront training cost, it can produce posterior estimates for \emph{any} new observation $\mathbf{x}$ without additional simulations.
+\end{definition}
+
+\textbf{Single-round NPE is amortized:} The neural network $q_\phi(\bm{\theta}\given\mathbf{x})$ is trained once and can then produce posterior samples for any $\mathbf{x}_\mathrm{obs}$ via a single forward pass ($\sim$1\,ms).
+
+\textbf{Sequential SNPE is NOT amortized:} Each round's proposal is tailored to a specific $\mathbf{x}_\mathrm{obs}$. A new observation requires rerunning all rounds.
+
+\begin{remark}[Clinical Implications]
+For the LB4D model in a DBS context:
+\begin{itemize}[nosep]
+    \item \textbf{Grid search (tvbo-optim):} 225 SLURM jobs per target PSD. New patient $\Rightarrow$ repeat everything.
+    \item \textbf{Amortized NPE:} Train once on $\sim$10k simulations. New patient $\Rightarrow$ one forward pass.
+    \item For cohort studies with dozens of patients $\times$ multiple recordings, amortization reduces compute by orders of magnitude.
+\end{itemize}
+\end{remark}
+
+
+% ======================================================================
+\section{Summary Statistics and Embedding Networks}
+\label{sec:summaries}
+% ======================================================================
+
+\subsection{The Role of Summary Statistics}
+
+SBI maps observations $\mathbf{x}$ to summary statistics $\mathbf{s} = s(\mathbf{x}) \in \R^m$ before feeding them to the density estimator. The quality of inference depends critically on whether $\mathbf{s}$ retains the information in $\mathbf{x}$ about $\bm{\theta}$.
+
+\begin{definition}[Sufficient Statistics]
+A statistic $\mathbf{s}(\mathbf{x})$ is \textbf{sufficient} for $\bm{\theta}$ if $p(\bm{\theta}\given\mathbf{x}) = p(\bm{\theta}\given\mathbf{s}(\mathbf{x}))$ for all $\mathbf{x}$. Insufficient statistics lead to wider posteriors (information loss).
+\end{definition}
+
+\subsection{Hand-Crafted Summary Statistics for Neural Models}
+
+For the LB4D model, the following summary statistics are used:
+\begin{itemize}[nosep]
+    \item \textbf{Log-PSD on a log-spaced frequency grid:} 100--150 frequency bins in $[0.5, 100]$\,Hz. This is the primary fitting target.
+    \item \textbf{Variance} $\mathrm{var}(V)$: Measures oscillation amplitude. Screens out fixed points ($\mathrm{var} < 0.02$).
+    \item \textbf{Range98} $= P_{99}(V) - P_1(V)$: Robust peak-to-trough amplitude.
+    \item \textbf{Kurtosis} $= \E[(V/\sigma_V)^4]$: Measures spikiness. Gaussian $= 3$; values $> 3$ indicate heavy tails (spiking).
+\end{itemize}
+
+The PSD captures spectral content but loses phase and timing information. Adding temporal features (autocorrelation, ISI statistics) can improve identifiability for parameters that affect dynamics at fixed spectral shape.
+
+\subsection{Learned Summary Statistics}
+
+Instead of hand-crafting $\mathbf{s}(\mathbf{x})$, one can learn it jointly with the density estimator:
+\begin{equation}
+\mathcal{L}(\phi, \psi) = -\frac{1}{N}\sum_{i=1}^{N} \log q_\phi\big(\bm{\theta}_i \given h_\psi(\mathbf{x}_i)\big),
+\end{equation}
+where $h_\psi$ is an embedding network (e.g., 1D CNN or Transformer) that processes raw time series or multi-channel data.
+
+\textbf{Architecture example for the LB4D model:}
+\begin{itemize}[nosep]
+    \item Input: raw $V(t)$ time series (e.g., 60{,}000 time steps)
+    \item 1D Conv layers: $1 \to 32 \to 64$ channels, kernel sizes 50, 20
+    \item Adaptive average pooling to fixed length
+    \item Linear projection to $\R^{64}$
+    \item Output fed to normalizing flow as conditioning variable
+\end{itemize}
+
+This approach can discover informative features beyond the PSD, such as waveform shape, phase relationships, and spike timing patterns.
+
+
+% ======================================================================
+\section{Practical Implementation}
+\label{sec:implementation}
+% ======================================================================
+
+\subsection{SBI for the Jansen--Rit Model}
+
+The Jansen--Rit model has 4 key parameters to infer: $\bm{\theta} = (A, B, C, \bar{p})$. The SBI workflow is:
+
+\begin{enumerate}
+    \item \textbf{Prior:} Uniform box prior with bounds from the literature:
+    \begin{equation}
+    A \in [2, 5], \quad B \in [10, 40], \quad C \in [80, 200], \quad \bar{p} \in [120, 350].
+    \end{equation}
+
+    \item \textbf{Simulator wrapper:}
+    \begin{itemize}[nosep]
+        \item Run the Jansen--Rit model for 6\,s at $dt = 0.1$\,ms
+        \item Discard 2\,s transient
+        \item Compute Welch PSD $\to$ interpolate to log-spaced grid $\to$ $\log_{10}$
+    \end{itemize}
+
+    \item \textbf{Training:} 1500 simulations, SNPE with NSF density estimator
+
+    \item \textbf{Sequential refinement:} 3 rounds of 500 simulations each
+\end{enumerate}
+
+\subsection{SBI for the LB4D-PVST Model}
+
+The LB4D model has 6 parameters to infer jointly:
+\begin{equation}
+\bm{\theta} = (d_V,\; w_{\mathrm{Pyr}\to\mathrm{Pyr}},\; C,\; I_\mathrm{ext}^\mathrm{Pyr},\; I_\mathrm{ext}^\mathrm{PV},\; I_\mathrm{ext}^\mathrm{SST}).
+\end{equation}
+
+\textbf{Prior bounds} from \texttt{PARAM\_REGISTRY} in \texttt{fit\_config.py}:
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Parameter & Lower & Upper \\
+\midrule
+$d_V$ & 0.5 & 1.1 \\
+$w_{\mathrm{Pyr}\to\mathrm{Pyr}}$ & 0.25 & 0.9 \\
+$C$ & 0.04 & 0.2 \\
+$I_\mathrm{ext}^\mathrm{Pyr}$ & 0.02 & 0.25 \\
+$I_\mathrm{ext}^\mathrm{PV}$ & 0.01 & 0.25 \\
+$I_\mathrm{ext}^\mathrm{SST}$ & 0.0 & 0.25 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Summary statistics:} The 103-dimensional summary vector consists of:
+\begin{itemize}[nosep]
+    \item 100 log-PSD values on a log-spaced grid in $[0.5, 100]$\,Hz
+    \item $\log_{10}(\mathrm{var}(V) + 10^{-10})$ --- log-amplitude (stable gradients)
+    \item $\log_{10}(\text{range98} + 10^{-10})$ --- log-range
+    \item Kurtosis of $V$ --- spikiness metric
+\end{itemize}
+
+Including the dynamics metrics as summary features naturally handles regime screening: the neural network learns that certain metric values are diagnostic of parameter regions (e.g., low kurtosis $\Leftrightarrow$ near-sinusoidal, not spiking).
+
+\subsection{Simulation Budget Guidelines}
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Method} & \textbf{Simulations} & \textbf{Notes} \\
+\midrule
+Single-round NPE & $\sim$1k per parameter & Amortized; one-time cost \\
+Sequential SNPE & $\sim$500/round $\times$ 3 rounds & Focused; per-observation \\
+Grid search (LB4D) & $\sim$150k total & Staged; per-observation \\
+ABC rejection & $\sim$100k--1M & Depends on tolerance \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For the LB4D model (6 parameters), roughly $\sim$3{,}000--6{,}000 simulations suffice for single-round NPE. Each simulation takes $\sim$1--5\,s (depending on $t_\mathrm{scale}$ and duration), giving a total wall-clock time of 1--8 hours on a single core, or $\sim$10--30 minutes on 20 cores.
+
+
+% ======================================================================
+\section{Diagnostics and Validation}
+\label{sec:diagnostics}
+% ======================================================================
+
+A learned posterior $q_\phi(\bm{\theta}\given\mathbf{x})$ is only useful if it is accurate. Several diagnostic tools exist:
+
+\subsection{Simulation-Based Calibration (SBC)}
+
+SBC checks whether credible intervals are well-calibrated. For a well-specified model and correctly learned posterior, the \emph{rank statistic}
+\begin{equation}
+r_k = \frac{1}{L}\sum_{l=1}^{L} \mathbb{1}\!\left[\theta_k^{(l)} < \theta_k^*\right], \qquad \theta_k^{(l)} \sim q_\phi(\bm{\theta}\given\mathbf{x}^*), \quad \bm{\theta}^* \sim p(\bm{\theta}), \quad \mathbf{x}^* \sim p(\mathbf{x}\given\bm{\theta}^*),
+\end{equation}
+should be uniformly distributed on $[0, 1]$ for each parameter $k$.
+
+\textbf{Interpretation:}
+\begin{itemize}[nosep]
+    \item U-shaped histogram: posterior is \emph{overconfident} (too narrow)
+    \item Inverted-U: posterior is \emph{underconfident} (too wide)
+    \item Skewed: systematic bias
+    \item Uniform: well-calibrated
+\end{itemize}
+
+\subsection{Coverage Tests}
+
+For nominal level $\alpha$, the $\alpha$-credible interval should contain the true $\bm{\theta}$ with frequency $\alpha$:
+\begin{equation}
+\Pr\!\left[\bm{\theta}^* \in \mathrm{CR}_\alpha\!\left(q_\phi(\cdot\given\mathbf{x}^*)\right)\right] \approx \alpha.
+\end{equation}
+
+Coverage is tested by repeating over many $(\bm{\theta}^*, \mathbf{x}^*)$ pairs drawn from the joint prior-simulator distribution.
+
+\subsection{Posterior Predictive Checks}
+
+Sample parameters from the posterior, simulate new data, and compare with the observation:
+\begin{equation}
+\bm{\theta}^{(l)} \sim q_\phi(\bm{\theta}\given\mathbf{x}_\mathrm{obs}), \quad \mathbf{x}^{(l)} \sim p(\mathbf{x}\given\bm{\theta}^{(l)}).
+\end{equation}
+
+If $\{\mathbf{x}^{(l)}\}$ visually and statistically resemble $\mathbf{x}_\mathrm{obs}$, the model and posterior are consistent.
+
+\subsection{Classifier Two-Sample Test (C2ST)}
+
+Train a binary classifier to distinguish posterior samples $\bm{\theta} \sim q_\phi(\bm{\theta}\given\mathbf{x}_\mathrm{obs})$ from reference samples. If the classifier accuracy is $\sim$50\%, the distributions are indistinguishable.
+
+
+% ======================================================================
+\section{Advanced Topics}
+\label{sec:advanced}
+% ======================================================================
+
+\subsection{Model Comparison via SBI}
+
+Given competing models $\mathcal{M}_1, \mathcal{M}_2$ (e.g., LB model with vs.\ without SST interneurons), the Bayes factor is:
+\begin{equation}
+B_{12} = \frac{p(\mathbf{x}_\mathrm{obs}\given\mathcal{M}_1)}{p(\mathbf{x}_\mathrm{obs}\given\mathcal{M}_2)} = \frac{\int p(\mathbf{x}_\mathrm{obs}\given\bm{\theta}_1, \mathcal{M}_1)\,p(\bm{\theta}_1\given\mathcal{M}_1)\,d\bm{\theta}_1}{\int p(\mathbf{x}_\mathrm{obs}\given\bm{\theta}_2, \mathcal{M}_2)\,p(\bm{\theta}_2\given\mathcal{M}_2)\,d\bm{\theta}_2}.
+\end{equation}
+
+SBI-based approaches:
+\begin{itemize}[nosep]
+    \item \textbf{NRE with model index:} Augment $\bm{\theta}$ with a discrete model indicator $m \in \{1, 2\}$. The learned ratio directly gives the posterior over models.
+    \item \textbf{Marginal likelihood from NPE:} Estimate $p(\mathbf{x}_\mathrm{obs}\given\mathcal{M})$ via importance sampling using the learned posterior as proposal.
+\end{itemize}
+
+\subsection{Scaling to Whole-Brain Models}
+
+Whole-brain models in TVB couple $\sim$100 regions, each with its own parameter set. Challenges and strategies:
+
+\begin{itemize}
+    \item \textbf{Hierarchical priors:} Share hyperparameters across regions: $I_\mathrm{ext}^{(i)} \sim \mathcal{N}(\mu_I, \sigma_I^2)$ with $(\mu_I, \sigma_I)$ inferred.
+    \item \textbf{Graph neural network embeddings:} Exploit connectome structure for the summary network $h_\psi$.
+    \item \textbf{Local-global decomposition:} Separate global parameters $(G, \tau)$ from region-specific parameters. Factor the posterior: $p(\bm{\theta}_\mathrm{global}, \bm{\theta}_\mathrm{local}\given\mathbf{x})$.
+    \item \textbf{GPU-accelerated simulation:} JAX-based simulators (as in tvbo-optim) enable batched simulation via \texttt{jax.vmap} on GPUs.
+\end{itemize}
+
+\subsection{Robust Posteriors Under Model Misspecification}
+
+When the real data-generating process differs from the simulator (which is always the case in neuroscience), the posterior may concentrate on the wrong parameter values. Mitigation strategies:
+\begin{itemize}[nosep]
+    \item \textbf{Generalized posteriors:} Use a tempered likelihood $p(\mathbf{x}\given\bm{\theta})^{1/T}$ with $T > 1$ to widen the posterior.
+    \item \textbf{Robust summary statistics:} Use features that are less sensitive to model misspecification (e.g., broad spectral features rather than narrow peaks).
+    \item \textbf{Posterior predictive checks:} Detect misspecification by checking if posterior predictions match the data.
+\end{itemize}
+
+
+% ======================================================================
+\section{Comparison: Grid Search vs.\ SBI for the LB4D Model}
+\label{sec:comparison}
+% ======================================================================
+
+\begin{table}[h]
+\centering
+\caption{Comparison of fitting approaches for the LB4D-PVST model.}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Feature} & \textbf{Grid Search} & \textbf{Single-Round NPE} & \textbf{Sequential SNPE} \\
+& \textbf{(tvbo-optim)} & & \\
+\midrule
+Simulations & $\sim$150k & $\sim$3k--6k & $\sim$500/round $\times$ 3 \\
+Parameters jointly & 2 (staged) & All 6--8 & All 6--8 \\
+Output & Point estimate & Full posterior & Sharper posterior \\
+Uncertainty & None & Yes & Yes \\
+Correlations visible & No & Yes & Yes \\
+Amortized & No & Yes & No \\
+Regime screening & Post-hoc penalty & Summary features & Proposal focusing \\
+New patient & Rerun all & Forward pass & Rerun rounds \\
+HPC requirement & 225 SLURM jobs & 1 node (or GPU) & 1 node (or GPU) \\
+Implementation & JAX + tvbo-optim & PyTorch + sbi & PyTorch + sbi \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Key insight:} SBI reduces the simulation budget by 1--2 orders of magnitude while providing richer output (full posterior with uncertainty). The amortized variant is particularly valuable for clinical applications where inference must be performed across many patients or recording sessions.
+
+\textbf{Complementary use:} Grid search results can inform an SBI prior (warm-starting), and SBI posteriors can guide more targeted grid searches in subsequent analyses.
+
+% ======================================================================
+\section{Software Ecosystem}
+\label{sec:software}
+% ======================================================================
+
+\begin{center}
+\begin{tabular}{lp{9cm}}
+\toprule
+\textbf{Package} & \textbf{Description} \\
+\midrule
+\texttt{sbi} & Main SBI library (NPE, NLE, NRE, sequential methods). PyTorch-based. \\
+\texttt{sbibm} & Standardized benchmarking suite for SBI methods. \\
+\texttt{lampe} & Lightweight PyTorch-native alternative to \texttt{sbi}. \\
+\texttt{BayesFlow} & TensorFlow-based SBI with emphasis on amortization. \\
+\texttt{tvb-optim} & The Virtual Brain optimization framework. JAX-based. \\
+\texttt{TVB} & The Virtual Brain simulator for whole-brain network models. \\
+\texttt{Brian2} & Spiking neural network simulator. \\
+\texttt{NEURON} & Detailed biophysical neuron simulator. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+
+% ======================================================================
+\section{Summary and Key Takeaways}
+\label{sec:summary}
+% ======================================================================
+
+\begin{enumerate}
+    \item \textbf{SBI enables Bayesian inference when likelihoods are intractable}---the standard situation in computational neuroscience.
+
+    \item \textbf{NPE} (Neural Posterior Estimation) trains a conditional normalizing flow $q_\phi(\bm{\theta}\given\mathbf{x})$ on simulated data. At inference, posterior samples are obtained in one forward pass.
+
+    \item \textbf{Sequential methods} (SNPE) focus simulations near the posterior for improved efficiency. Three rounds of 500 simulations often suffice.
+
+    \item \textbf{Amortization} allows instant inference for new observations---critical for clinical pipelines processing multiple patients.
+
+    \item \textbf{Summary statistics} are key: the log-PSD is a natural choice for neural dynamics models. Including amplitude and kurtosis metrics handles regime screening. Learned embeddings can discover features beyond the PSD.
+
+    \item \textbf{Diagnostics} (SBC, coverage tests, posterior predictive checks) are essential for validating learned posteriors.
+
+    \item \textbf{Compared to the tvbo-optim grid search pipeline:} SBI uses $\sim$50$\times$ fewer simulations, provides a full posterior with correlations and uncertainty, and can be amortized across patients. The grid search approach remains valuable for its interpretability, exhaustive coverage of 2D landscapes, and compatibility with HPC infrastructure.
+\end{enumerate}
+
+
+% ======================================================================
+% References
+% ======================================================================
+
+\begin{thebibliography}{99}
+
+\bibitem{cranmer2020}
+K.~Cranmer, J.~Brehmer, and G.~Louppe.
+\newblock The frontier of simulation-based inference.
+\newblock \emph{Proceedings of the National Academy of Sciences}, 117(48):30055--30062, 2020.
+
+\bibitem{goncalves2020}
+P.~J.~Gon\c{c}alves, J.~M.~Lueckmann, M.~Deistler, et al.
+\newblock Training deep neural density estimators to identify mechanistic models of neural dynamics.
+\newblock \emph{eLife}, 9:e56261, 2020.
+
+\bibitem{lueckmann2017}
+J.~M.~Lueckmann, P.~J.~Gon\c{c}alves, G.~Bassetto, et al.
+\newblock Flexible statistical inference for mechanistic models of neural dynamics.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2017.
+
+\bibitem{jansen1995}
+B.~H.~Jansen and V.~G.~Rit.
+\newblock Electroencephalogram and visual evoked potential generation in a mathematical model of coupled cortical columns.
+\newblock \emph{Biological Cybernetics}, 73(4):357--366, 1995.
+
+\bibitem{breakspear2003}
+M.~Breakspear, J.~A.~Roberts, J.~R.~Terry, et al.
+\newblock Modulation of excitatory synaptic coupling facilitates synchronization and complex dynamics in a biophysical model of neuronal dynamics.
+\newblock \emph{Network: Computation in Neural Systems}, 14(4):703--732, 2003.
+
+\bibitem{larter1999}
+R.~Larter, B.~Speelman, and R.~M.~Worth.
+\newblock A coupled ordinary differential equation lattice model for the simulation of epileptic seizures.
+\newblock \emph{Chaos}, 9(3):795--804, 1999.
+
+\bibitem{papamakarios2021}
+G.~Papamakarios, E.~Nalisnick, D.~J.~Rezende, S.~Mohamed, and B.~Lakshminarayanan.
+\newblock Normalizing flows for probabilistic modeling and inference.
+\newblock \emph{Journal of Machine Learning Research}, 22(57):1--64, 2021.
+
+\bibitem{talts2018}
+S.~Talts, M.~Betancourt, D.~Simpson, A.~Vehtari, and A.~Gelman.
+\newblock Validating Bayesian inference algorithms with simulation-based calibration.
+\newblock \emph{arXiv:1804.06788}, 2018.
+
+\bibitem{deistler2022}
+M.~Deistler, P.~J.~Gon\c{c}alves, and J.~H.~Macke.
+\newblock Truncated proposals for scalable and hassle-free simulation-based inference.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2022.
+
+\bibitem{greenberg2019}
+D.~S.~Greenberg, M.~Nonnenmacher, and J.~H.~Macke.
+\newblock Automatic posterior transformation for likelihood-free inference.
+\newblock In \emph{International Conference on Machine Learning}, 2019.
+
+\end{thebibliography}
+
+\end{document}
